@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AirDraw — Draw in the air with your hands</title>
+<style>
+  :root {
+    --bg: #0a0e14;
+    --panel: rgba(20, 26, 38, 0.72);
+    --border: rgba(255, 255, 255, 0.08);
+    --text: #e6edf3;
+    --muted: #8b98a9;
+    --accent: #4cc2ff;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+  }
+  #stage {
+    position: relative;
+    width: 100vw; height: 100vh;
+    display: flex; align-items: center; justify-content: center;
+  }
+  /* The mirrored video + canvases are flipped horizontally so it feels like a glass mirror */
+  #video, #overlay, #drawing {
+    position: absolute;
+    top: 50%; left: 50%;
+    transform: translate(-50%, -50%) scaleX(-1);
+    max-width: 100%; max-height: 100%;
+    border-radius: 14px;
+  }
+  #video  { object-fit: cover; filter: brightness(0.55) saturate(0.9); }
+  #drawing { z-index: 2; }
+  #overlay { z-index: 3; }
+
+  /* glass control panel */
+  #panel {
+    position: absolute; z-index: 10;
+    bottom: 22px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 16px;
+    padding: 12px 18px;
+    background: var(--panel);
+    backdrop-filter: blur(14px);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    box-shadow: 0 8px 40px rgba(0,0,0,0.5);
+    user-select: none;
+  }
+  .group { display: flex; align-items: center; gap: 8px; }
+  .sep { width: 1px; height: 30px; background: var(--border); }
+  .swatch {
+    width: 26px; height: 26px; border-radius: 50%;
+    cursor: pointer; border: 2px solid transparent;
+    transition: transform .12s ease;
+  }
+  .swatch:hover { transform: scale(1.15); }
+  .swatch.active { border-color: #fff; transform: scale(1.15); }
+  button {
+    background: rgba(255,255,255,0.06); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 14px; font-size: 13px; cursor: pointer;
+    transition: background .12s ease;
+  }
+  button:hover { background: rgba(255,255,255,0.14); }
+  label { font-size: 12px; color: var(--muted); }
+  input[type=range] { accent-color: var(--accent); width: 90px; }
+
+  #status {
+    position: absolute; top: 18px; left: 50%; transform: translateX(-50%);
+    z-index: 10; font-size: 13px; color: var(--muted);
+    background: var(--panel); backdrop-filter: blur(14px);
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 8px 16px; text-align: center;
+  }
+  #status b { color: var(--accent); }
+  #hint {
+    position: absolute; top: 16px; right: 18px; z-index: 10;
+    max-width: 230px; font-size: 11.5px; line-height: 1.6; color: var(--muted);
+    background: var(--panel); backdrop-filter: blur(14px);
+    border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+  }
+  #hint b { color: var(--text); }
+  kbd {
+    background: rgba(255,255,255,0.1); border-radius: 5px;
+    padding: 1px 6px; font-size: 11px;
+  }
+  #loader {
+    position: absolute; inset: 0; z-index: 20;
+    display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 14px; background: var(--bg);
+    font-size: 15px; color: var(--muted);
+  }
+  .spinner {
+    width: 34px; height: 34px; border: 3px solid var(--border);
+    border-top-color: var(--accent); border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <video id="video" playsinline></video>
+    <canvas id="drawing"></canvas>
+    <canvas id="overlay"></canvas>
+
+    <div id="status">Show your hand — point your <b>index finger</b> to draw</div>
+
+    <div id="hint">
+      <b>Gestures</b><br>
+      ☝️ <b>Index only</b> → draw<br>
+      ✌️ <b>Index + middle</b> → move (pen up)<br>
+      ✋ <b>Open palm + wave</b> → erase<br>
+      <br>
+      <b>Keys</b> &nbsp;<kbd>C</kbd> clear &nbsp;<kbd>S</kbd> save &nbsp;<kbd>[</kbd><kbd>]</kbd> size
+    </div>
+
+    <div id="panel">
+      <div class="group" id="colors"></div>
+      <div class="sep"></div>
+      <div class="group">
+        <label>Size</label>
+        <input type="range" id="size" min="2" max="40" value="8" />
+      </div>
+      <div class="sep"></div>
+      <div class="group">
+        <button id="undo">Undo</button>
+        <button id="clear">Clear</button>
+        <button id="save">Save PNG</button>
+      </div>
+    </div>
+
+    <div id="loader">
+      <div class="spinner"></div>
+      <div id="loadtext">Starting camera &amp; loading hand-tracking model…</div>
+    </div>
+  </div>
+
+  <!-- MediaPipe Hands (Google) via CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+
+<script>
+const video    = document.getElementById('video');
+const overlay  = document.getElementById('overlay');
+const drawing  = document.getElementById('drawing');
+const octx     = overlay.getContext('2d');
+const dctx     = drawing.getContext('2d');
+const statusEl = document.getElementById('status');
+const loader   = document.getElementById('loader');
+const loadtext = document.getElementById('loadtext');
+
+// ---- drawing state ----
+const PALETTE = ['#4cc2ff', '#ff5c8a', '#5cff9d', '#ffd24c', '#c08bff', '#ffffff'];
+let color   = PALETTE[0];
+let size    = 8;
+let drawSmooth = null;          // smoothed cursor position {x,y}
+let palmSmooth = null;          // smoothed palm-center position {x,y}
+let lastPoint  = null;          // previous drawn point
+let lastErase  = null;          // previous palm position while erasing
+let mode = 'idle';              // 'draw' | 'erase' | 'move' | 'idle'
+const strokes = [];             // saved strokes for undo
+let current = null;
+
+// ---- palette UI ----
+const colorsEl = document.getElementById('colors');
+PALETTE.forEach((c, i) => {
+  const s = document.createElement('div');
+  s.className = 'swatch' + (i === 0 ? ' active' : '');
+  s.style.background = c;
+  s.onclick = () => {
+    color = c;
+    document.querySelectorAll('.swatch').forEach(e => e.classList.remove('active'));
+    s.classList.add('active');
+  };
+  colorsEl.appendChild(s);
+});
+document.getElementById('size').oninput  = e => size = +e.target.value;
+document.getElementById('clear').onclick = clearCanvas;
+document.getElementById('save').onclick  = saveImage;
+document.getElementById('undo').onclick  = undo;
+
+function clearCanvas() {
+  dctx.clearRect(0, 0, drawing.width, drawing.height);
+  strokes.length = 0;
+}
+function undo() {
+  strokes.pop();
+  redraw();
+}
+function redraw() {
+  dctx.clearRect(0, 0, drawing.width, drawing.height);
+  for (const st of strokes) {
+    dctx.strokeStyle = st.color;
+    dctx.lineWidth = st.size;
+    dctx.lineCap = 'round'; dctx.lineJoin = 'round';
+    dctx.beginPath();
+    st.pts.forEach((p, i) => i ? dctx.lineTo(p.x, p.y) : dctx.moveTo(p.x, p.y));
+    dctx.stroke();
+  }
+}
+function saveImage() {
+  // composite onto a dark background so the drawing is visible
+  const out = document.createElement('canvas');
+  out.width = drawing.width; out.height = drawing.height;
+  const o = out.getContext('2d');
+  o.fillStyle = '#0a0e14';
+  o.fillRect(0, 0, out.width, out.height);
+  o.drawImage(drawing, 0, 0);
+  const a = document.createElement('a');
+  a.download = 'airdraw-' + Date.now() + '.png';
+  a.href = out.toDataURL('image/png');
+  a.click();
+}
+
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'c') clearCanvas();
+  else if (k === 's') saveImage();
+  else if (k === 'z' && (e.ctrlKey || e.metaKey)) undo();
+  else if (e.key === '[') { size = Math.max(2, size - 2); document.getElementById('size').value = size; }
+  else if (e.key === ']') { size = Math.min(40, size + 2); document.getElementById('size').value = size; }
+});
+
+// ---- size canvases to match the displayed video ----
+function fitCanvases() {
+  const r = video.getBoundingClientRect();
+  [overlay, drawing].forEach(c => {
+    if (c.width !== r.width || c.height !== r.height) {
+      // preserve drawing when resizing
+      if (c === drawing && c.width) {
+        const tmp = document.createElement('canvas');
+        tmp.width = c.width; tmp.height = c.height;
+        tmp.getContext('2d').drawImage(c, 0, 0);
+        c.width = r.width; c.height = r.height;
+        dctx.drawImage(tmp, 0, 0, c.width, c.height);
+      } else {
+        c.width = r.width; c.height = r.height;
+      }
+    }
+  });
+}
+
+// ---- finger-state helpers (landmarks are normalized 0..1) ----
+function fingersUp(lm) {
+  // returns [index, middle, ring, pinky] extended booleans + thumb
+  const up = [];
+  // For each finger: tip is "up" if tip is above (smaller y) the PIP joint
+  const tips = [8, 12, 16, 20], pips = [6, 10, 14, 18];
+  for (let i = 0; i < 4; i++) up.push(lm[tips[i]].y < lm[pips[i]].y - 0.02);
+  // thumb: compare tip x to IP joint x (rough, handedness-agnostic)
+  const thumb = Math.abs(lm[4].x - lm[2].x) > 0.05;
+  return { index: up[0], middle: up[1], ring: up[2], pinky: up[3], thumb, all: up };
+}
+
+function setStatus(html) { statusEl.innerHTML = html; }
+
+// ---- MediaPipe setup ----
+const hands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+hands.setOptions({
+  maxNumHands: 1,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.7,
+  minTrackingConfidence: 0.6
+});
+hands.onResults(onResults);
+
+function onResults(res) {
+  fitCanvases();
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+
+  if (!res.multiHandLandmarks || res.multiHandLandmarks.length === 0) {
+    drawSmooth = null; palmSmooth = null; lastPoint = null; lastErase = null;
+    current = null; mode = 'idle';
+    setStatus('Show your hand — point your <b>index finger</b> to draw');
+    return;
+  }
+
+  const lm = res.multiHandLandmarks[0];
+  const f = fingersUp(lm);
+
+  // Index fingertip position mapped to canvas pixels (canvas is CSS-flipped, so use raw x)
+  const W = overlay.width, H = overlay.height;
+  const raw = { x: lm[8].x * W, y: lm[8].y * H };
+
+  // exponential smoothing to reduce jitter
+  if (!drawSmooth) drawSmooth = { ...raw };
+  drawSmooth.x += (raw.x - drawSmooth.x) * 0.45;
+  drawSmooth.y += (raw.y - drawSmooth.y) * 0.45;
+  const p = { x: drawSmooth.x, y: drawSmooth.y };
+
+  // palm center (middle-finger MCP joint) + hand span for a hand-sized eraser
+  const palmRaw = { x: lm[9].x * W, y: lm[9].y * H };
+  if (!palmSmooth) palmSmooth = { ...palmRaw };
+  palmSmooth.x += (palmRaw.x - palmSmooth.x) * 0.5;
+  palmSmooth.y += (palmRaw.y - palmSmooth.y) * 0.5;
+  const span = Math.hypot((lm[0].x - lm[9].x) * W, (lm[0].y - lm[9].y) * H);
+  const eraseR = Math.max(45, span * 1.4);   // eraser radius scales with hand size
+
+  // decide mode from gesture
+  const openPalm = f.index && f.middle && f.ring && f.pinky;
+  if (openPalm)               mode = 'erase';
+  else if (f.index && f.middle) mode = 'move';
+  else if (f.index)           mode = 'draw';
+  else                        mode = 'idle';
+
+  // ---- act on mode ----
+  if (mode === 'draw') {
+    if (lastPoint) {
+      dctx.strokeStyle = color;
+      dctx.lineWidth = size;
+      dctx.lineCap = 'round'; dctx.lineJoin = 'round';
+      dctx.beginPath();
+      dctx.moveTo(lastPoint.x, lastPoint.y);
+      dctx.lineTo(p.x, p.y);
+      dctx.stroke();
+      current.pts.push({ x: p.x, y: p.y });
+    } else {
+      current = { color, size, pts: [{ x: p.x, y: p.y }] };
+      strokes.push(current);
+    }
+    lastPoint = p;
+    lastErase = null;
+    setStatus('✏️ <b>Drawing</b> — raise a second finger to lift the pen');
+  } else if (mode === 'erase') {
+    // Open palm = big eraser. Waving the palm sweeps a wide band along its path.
+    dctx.save();
+    dctx.globalCompositeOperation = 'destination-out';
+    if (lastErase) {
+      dctx.strokeStyle = 'rgba(0,0,0,1)';
+      dctx.lineWidth = eraseR * 2;
+      dctx.lineCap = 'round'; dctx.lineJoin = 'round';
+      dctx.beginPath();
+      dctx.moveTo(lastErase.x, lastErase.y);
+      dctx.lineTo(palmSmooth.x, palmSmooth.y);
+      dctx.stroke();
+    }
+    dctx.beginPath();
+    dctx.arc(palmSmooth.x, palmSmooth.y, eraseR, 0, Math.PI * 2);
+    dctx.fill();
+    dctx.restore();
+    lastErase = { x: palmSmooth.x, y: palmSmooth.y };
+    lastPoint = null; current = null;
+    setStatus('🧽 <b>Erasing</b> — wave your open palm over the drawing');
+  } else {
+    lastPoint = null; lastErase = null; current = null;
+    setStatus(mode === 'move'
+      ? '✋ <b>Pen up</b> — drop your middle finger to draw'
+      : 'Point your <b>index finger</b> to draw');
+  }
+
+  // ---- draw cursor + skeleton on overlay ----
+  drawCursor(mode === 'erase' ? palmSmooth : p, mode, eraseR);
+}
+
+function drawCursor(p, mode, eraseR) {
+  const ring = mode === 'erase' ? eraseR : size / 2 + 6;
+  octx.beginPath();
+  octx.arc(p.x, p.y, ring, 0, Math.PI * 2);
+  octx.strokeStyle = mode === 'erase' ? '#ff5c8a' : (mode === 'draw' ? color : 'rgba(255,255,255,0.7)');
+  octx.lineWidth = mode === 'erase' ? 3 : 2;
+  if (mode === 'erase') { octx.fillStyle = 'rgba(255,92,138,0.12)'; octx.fill(); }
+  octx.stroke();
+  if (mode === 'draw') {
+    octx.beginPath();
+    octx.arc(p.x, p.y, 2.5, 0, Math.PI * 2);
+    octx.fillStyle = color; octx.fill();
+  }
+}
+
+// ---- start camera ----
+async function start() {
+  try {
+    const cam = new Camera(video, {
+      onFrame: async () => { await hands.send({ image: video }); },
+      width: 1280, height: 720
+    });
+    await cam.start();
+    // wait for first frame so dimensions exist
+    const waitReady = setInterval(() => {
+      if (video.videoWidth) {
+        clearInterval(waitReady);
+        fitCanvases();
+        loader.style.display = 'none';
+      }
+    }, 120);
+  } catch (err) {
+    loadtext.innerHTML =
+      'Could not start the camera.<br><br>' +
+      '• Allow camera access when prompted<br>' +
+      '• Run this over <b>http://localhost</b> or open the file directly in Chrome<br><br>' +
+      '<small>' + (err && err.message ? err.message : err) + '</small>';
+  }
+}
+window.addEventListener('resize', fitCanvases);
+start();
+</script>
+</body>
+</html>
